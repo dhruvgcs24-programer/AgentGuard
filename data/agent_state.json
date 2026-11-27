@@ -1,7 +1,7 @@
 {
   "state": "TRUSTED",
   "mode": "enforce",
-  "pid": 8824,
-  "landlock_abi": 7,
+  "pid": 26756,
+  "landlock_abi": 3,
   "has_kernel_c_executor": true
 }

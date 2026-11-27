@@ -204,7 +204,7 @@ class AIAgent:
         if is_tainted:
             self.set_state("TAINTED", "; ".join(reasons))
 
-        cmd = ["curl", "-sS", url]
+        cmd = ["curl", "-sS", "--connect-timeout", "2", url]
         res = self.broker.run_tool(cmd, mode=self.mode, agent_state=self.state)
 
         # Inspect retrieved response body for indirect prompt injections

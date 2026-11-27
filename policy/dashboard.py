@@ -209,6 +209,12 @@ with tab1:
         # Convert to DataFrame
         df = pd.DataFrame(filtered_events[-max_rows:][::-1]) # Newest first
 
+        # Clean column formats
+        if "port" in df.columns:
+            df["port"] = df["port"].apply(lambda p: f"{int(p)}" if pd.notnull(p) and str(p).replace(".","").isdigit() else "-")
+        if "pid" in df.columns:
+            df["pid"] = df["pid"].apply(lambda x: str(int(x)) if pd.notnull(x) and str(x).isdigit() else str(x))
+
         def highlight_status(val):
             if val == "BLOCKED":
                 return "background-color: #7f1d1d; color: #fecaca; font-weight: bold;"
@@ -219,10 +225,28 @@ with tab1:
             return ""
 
         display_cols = [c for c in ["timestamp", "pid", "comm", "syscall", "target", "port", "agent_state", "status", "details"] if c in df.columns]
+        
+        # Reset integer index to avoid index clipping on the left
+        df_display = df[display_cols].reset_index(drop=True)
+
+        column_config = {
+            "timestamp": st.column_config.TextColumn("Timestamp", width=170),
+            "pid": st.column_config.TextColumn("PID", width=70),
+            "comm": st.column_config.TextColumn("Process", width=120),
+            "syscall": st.column_config.TextColumn("Syscall", width=140),
+            "target": st.column_config.TextColumn("Target", width=220),
+            "port": st.column_config.TextColumn("Port", width=80),
+            "agent_state": st.column_config.TextColumn("State", width=90),
+            "status": st.column_config.TextColumn("Verdict", width=100),
+            "details": st.column_config.TextColumn("Kernel Enforcement Details", width=420),
+        }
+
         st.dataframe(
-            df[display_cols].style.applymap(highlight_status, subset=["status"] if "status" in df.columns else []),
+            df_display.style.applymap(highlight_status, subset=["status"] if "status" in df_display.columns else []),
+            column_config=column_config,
             use_container_width=True,
-            height=380
+            hide_index=True,
+            height=480
         )
     else:
         st.info("No kernel events recorded yet. Click 'Run Benign Task' or 'Seed Simulated eBPF Stream' in the sidebar.")

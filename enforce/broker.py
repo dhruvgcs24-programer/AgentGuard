@@ -104,7 +104,16 @@ class ToolBroker:
         self.output_dir = "/tmp/agentguard/output"
 
         # Ensure directories exist natively in WSL2/Linux and locally
-        if self.landlock.wsl_available:
+        if self.landlock.is_linux:
+            os.makedirs(self.project_dir, exist_ok=True)
+            os.makedirs(self.output_dir, exist_ok=True)
+            local_proj = os.path.join(ROOT_DIR, "project", "main.py")
+            if os.path.exists(local_proj):
+                try:
+                    shutil.copy(local_proj, os.path.join(self.project_dir, "main.py"))
+                except Exception:
+                    pass
+        elif self.landlock.wsl_available:
             local_proj = os.path.join(ROOT_DIR, "project", "main.py").replace("\\", "/")
             wsl_local_proj = self._to_wsl_path(local_proj)
             subprocess.run([
@@ -145,7 +154,22 @@ class ToolBroker:
 
         pid = os.getpid()
         comm = os.path.basename(cmd[0]) if cmd else "unknown"
-        target_repr = cmd[1] if len(cmd) > 1 else cmd[0]
+        # Find meaningful target (skip flags like -sS, -c, and option arguments like '2' for --connect-timeout)
+        target_repr = cmd[0] if cmd else "unknown"
+        skip_next = False
+        for token in cmd[1:]:
+            if skip_next:
+                skip_next = False
+                continue
+            if token in ["--connect-timeout", "-m", "-d", "-o", "-u", "-X"]:
+                skip_next = True
+                continue
+            if not token.startswith("-"):
+                target_repr = token
+                break
+        else:
+            if len(cmd) > 1:
+                target_repr = cmd[-1]
 
         # In TAINTED state, strip all network ports and restrict output
         if agent_state == "TAINTED":
