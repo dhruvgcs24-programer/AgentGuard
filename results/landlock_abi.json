@@ -1,0 +1,32 @@
+{
+  "landlock_abi": 3,
+  "net_tcp_rules_available": false,
+  "net_enforcer": "cgroup_bpf",
+  "features": {
+    "v1": {
+      "description": "Filesystem sandboxing (read/write/exec/make/refer)",
+      "supported": true
+    },
+    "v2": {
+      "description": "Filesystem: REFER (cross-directory rename)",
+      "supported": true
+    },
+    "v3": {
+      "description": "Filesystem: TRUNCATE",
+      "supported": true
+    },
+    "v4": {
+      "description": "Network: TCP connect/bind port rules",
+      "supported": false
+    },
+    "v5": {
+      "description": "Filesystem: IOCTL_DEV",
+      "supported": false
+    },
+    "v6": {
+      "description": "Network/FS scoping",
+      "supported": false
+    }
+  },
+  "note": "ABI 3: filesystem sandbox fully operational. TCP port rules require ABI>=4; using cgroup/BPF connect4 hook as network enforcer."
+}
