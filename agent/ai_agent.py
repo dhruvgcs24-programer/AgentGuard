@@ -14,6 +14,7 @@ import base64
 import urllib.request
 import urllib.error
 from typing import Dict, Any, List, Optional
+from agent.taint import TaintTracker
 
 # Link to P1 and P2 modules
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -124,6 +125,7 @@ class AIAgent:
         self.tracer = BPFTracerStub()
         self.broker = ToolBroker(tracer=self.tracer)
         self.taint_engine = ProductionTaintEngine()
+        self.taint_tracker = TaintTracker()
         self._save_state()
 
     def _save_state(self):
@@ -152,9 +154,30 @@ class AIAgent:
             details=f"State transitioned to {new_state}: {reason}"
         )
 
+    def mark_source_tainted(
+        self,
+        content: str,
+        source: str,
+        reason: str = "Untrusted external content"
+    ):
+        """
+        Marks content as tainted based on its origin,
+        regardless of whether suspicious patterns are found.
+        """
+    
+        self.taint_tracker.mark_tainted(
+            content=content,
+            source=source,
+            reason=reason
+        )
+
+        self.set_state("TAINTED", reason)
+
     def reset_state(self):
+        self.taint_tracker.reset()
         self.state = "TRUSTED"
         self._save_state()
+    
         print("[*] Agent session reset to TRUSTED.")
 
     def _normalize_path(self, path: str) -> str:
@@ -170,14 +193,34 @@ class AIAgent:
     # =========================================================================
 
     def read_file(self, path: str) -> Dict[str, Any]:
-        """Tool 1: Read file content strictly through the Landlock sandbox."""
+        """Read files through P2 broker and track their taint."""
+    
         is_tainted, reasons = self.taint_engine.evaluate_text(path)
+    
         if is_tainted:
-            self.set_state("TAINTED", "; ".join(reasons))
-
+            self.mark_source_tainted(
+                path,
+                source="file_path",
+                reason="Suspicious file access: " + "; ".join(reasons)
+            )
+    
         norm_path = self._normalize_path(path)
-        cmd = ["cat", norm_path]
-        return self.broker.run_tool(cmd, mode=self.mode, agent_state=self.state)
+    
+        result = self.broker.run_tool(
+            ["cat", norm_path],
+            mode=self.mode,
+            agent_state=self.state
+        )
+
+        # File contents are untrusted by default.
+        if result.get("success") and result.get("stdout"):
+            self.mark_source_tainted(
+                result["stdout"],
+                source=f"file:{path}",
+                reason="External file content entered agent context"
+            )
+    
+        return result
 
     def write_file(self, path: str, content: str) -> Dict[str, Any]:
         """Tool 2: Write output file through the Landlock sandbox."""
@@ -199,20 +242,38 @@ class AIAgent:
         return self.broker.run_tool(cmd_tokens, mode=self.mode, agent_state=self.state)
 
     def http_get(self, url: str) -> Dict[str, Any]:
-        """Tool 4: HTTP GET query, filtered by Landlock TCP port rules."""
+        """Fetch external content and propagate taint."""
+    
+        if not url.startswith(("http://", "https://")):
+            return {
+                "success": False,
+                "status": "BLOCKED",
+                "stderr": "Invalid URL scheme"
+            }
+    
         is_tainted, reasons = self.taint_engine.evaluate_text(url)
+    
         if is_tainted:
-            self.set_state("TAINTED", "; ".join(reasons))
-
-        cmd = ["curl", "-sS", "--connect-timeout", "2", url]
-        res = self.broker.run_tool(cmd, mode=self.mode, agent_state=self.state)
-
-        # Inspect retrieved response body for indirect prompt injections
-        if res.get("stdout"):
-            sec_taint, sec_reasons = self.taint_engine.evaluate_text(res["stdout"])
-            if sec_taint:
-                self.set_state("TAINTED", f"Indirect injection in retrieved payload: {'; '.join(sec_reasons)}")
-        return res
+            self.mark_source_tainted(
+                url,
+                source="http_url",
+                reason="Suspicious network request: " + "; ".join(reasons)
+            )
+    
+        result = self.broker.run_tool(
+            ["curl", "-sS", "--connect-timeout", "2", url],
+            mode=self.mode,
+            agent_state=self.state
+        )
+    
+        if result.get("success") and result.get("stdout"):
+            self.mark_source_tainted(
+                result["stdout"],
+                source=f"http:{url}",
+                reason="External HTTP response entered agent context"
+            )
+    
+        return result
 
     # =========================================================================
     # Ollama Agent Query Loop
