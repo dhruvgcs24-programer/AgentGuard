@@ -1,0 +1,41 @@
+{
+  "timestamp": "2026-11-29T17:58:43Z",
+  "trials_per_mode": 50,
+  "kernel_landlock_abi": 3,
+  "modes": {
+    "plain_subprocess_baseline": {
+      "count": 50,
+      "mean_ms": 1.678,
+      "median_ms": 1.69,
+      "min_ms": 1.156,
+      "max_ms": 2.736,
+      "p95_ms": 2.264,
+      "p99_ms": 2.736,
+      "stdev_ms": 0.367
+    },
+    "landlock_c_executor": {
+      "count": 50,
+      "mean_ms": 15.939,
+      "median_ms": 12.82,
+      "min_ms": 7.19,
+      "max_ms": 80.95,
+      "p95_ms": 45.73,
+      "p99_ms": 80.95,
+      "stdev_ms": 12.827
+    },
+    "landlock_ctypes_python": {
+      "count": 50,
+      "mean_ms": 4.742,
+      "median_ms": 4.272,
+      "min_ms": 3.62,
+      "max_ms": 16.977,
+      "p95_ms": 7.271,
+      "p99_ms": 16.977,
+      "stdev_ms": 2.015
+    }
+  },
+  "landlock_c_overhead": {
+    "delta_ms": 11.13,
+    "overhead_percent": 658.6
+  }
+}
