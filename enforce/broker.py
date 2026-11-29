@@ -16,6 +16,7 @@ import shutil
 import ctypes
 import subprocess
 import platform
+import yaml
 from typing import List, Dict, Any, Optional
 
 # Link to P1 tracer (stub used only as telemetry writer, never for real enforcement)
@@ -139,6 +140,31 @@ class ToolBroker:
         os.makedirs(os.path.join(ROOT_DIR, "project"), exist_ok=True)
         os.makedirs(os.path.join(ROOT_DIR, "output"), exist_ok=True)
 
+    def load_profile_from_yaml(self, state: str = "TRUSTED") -> Dict[str, Any]:
+        """Load filesystem and network profile from policy/default_policy.yaml."""
+        yaml_path = os.path.join(ROOT_DIR, "policy", "default_policy.yaml")
+        if os.path.exists(yaml_path):
+            try:
+                with open(yaml_path, "r") as f:
+                    data = yaml.safe_load(f)
+                sec = data.get(state, {})
+                fs = sec.get("filesystem", {})
+                net = sec.get("network", {})
+                return {
+                    "ro_paths": fs.get("ro_paths", [self.project_dir]),
+                    "rw_paths": fs.get("rw_paths", [self.output_dir]),
+                    "exec_allowlist": fs.get("exec_allowlist", []),
+                    "allowed_net_ports": net.get("allowed_net_ports", [11434] if state == "TRUSTED" else [])
+                }
+            except Exception:
+                pass
+        return {
+            "ro_paths": [self.project_dir],
+            "rw_paths": [self.output_dir],
+            "exec_allowlist": [],
+            "allowed_net_ports": [11434] if state == "TRUSTED" else []
+        }
+
     def _to_wsl_path(self, win_path: str) -> str:
         """Converts Windows path (D:\\...) to WSL2 path (/mnt/d/...) while preserving Linux root paths."""
         p = win_path.replace("\\", "/")
@@ -166,11 +192,7 @@ class ToolBroker:
         status="BLOCKED" ONLY when executor stderr contains "Permission denied"
         (real Landlock kernel denial). A curl timeout is NOT a BLOCKED status.
         """
-        profile = custom_profile or {
-            "ro_paths": [self.project_dir],
-            "rw_paths": [self.output_dir],
-            "allowed_net_ports": [11434]  # Ollama port
-        }
+        profile = custom_profile or self.load_profile_from_yaml(agent_state)
 
         net_enforcer = "landlock_tcp" if self.abi_version >= 4 else "cgroup_bpf"
 
@@ -207,6 +229,8 @@ class ToolBroker:
                     exec_cmd.extend(["--ro", p])
                 for p in profile.get("rw_paths", []):
                     exec_cmd.extend(["--rw", p])
+                for p in profile.get("exec_allowlist", []):
+                    exec_cmd.extend(["--exec-allow", p])
                 for port in profile.get("allowed_net_ports", []):
                     exec_cmd.extend(["--allow-port", str(port)])
                 exec_cmd.append("--")
@@ -218,6 +242,8 @@ class ToolBroker:
                     exec_cmd.extend(["--ro", self._to_wsl_path(p)])
                 for p in profile.get("rw_paths", []):
                     exec_cmd.extend(["--rw", self._to_wsl_path(p)])
+                for p in profile.get("exec_allowlist", []):
+                    exec_cmd.extend(["--exec-allow", self._to_wsl_path(p)])
                 for port in profile.get("allowed_net_ports", []):
                     exec_cmd.extend(["--allow-port", str(port)])
                 exec_cmd.append("--")
