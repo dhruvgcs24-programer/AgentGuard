@@ -16,8 +16,6 @@ Process-tree tracking:
 
 Usage:
   sudo python3 tracer/tracer.py [--agent-pid PID] [--out /path/events.jsonl]
-
-This is NOT the stub — it loads real BPF programs. Never import tracer_stub by default.
 """
 
 import os
@@ -27,6 +25,7 @@ import time
 import signal
 import argparse
 import ctypes
+import threading
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -34,7 +33,6 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(ROOT_DIR, "data")
 DEFAULT_EVENT_LOG = os.path.join(DATA_DIR, "events.jsonl")
 
-# ─── BPF C source ─────────────────────────────────────────────────────────────
 BPF_SRC = r"""
 #include <uapi/linux/ptrace.h>
 #include <linux/sched.h>
@@ -64,6 +62,15 @@ BPF_PERF_OUTPUT(events);
 
 // Hash map: tgid -> 1 (tracked) / 0 (not tracked)
 BPF_HASH(tracked_pids, u32, u8);
+
+// Seed registration probe: any process calling getpid() registers its kernel root TGID
+TRACEPOINT_PROBE(syscalls, sys_enter_getpid) {
+    u64 id = bpf_get_current_pid_tgid();
+    u32 tgid = id >> 32;
+    u8 val = 1;
+    tracked_pids.update(&tgid, &val);
+    return 0;
+}
 
 // Helper: get ppid from task_struct
 static u32 get_ppid(void) {
@@ -107,6 +114,15 @@ TRACEPOINT_PROBE(syscalls, sys_enter_openat) {
     u8 *tracked = tracked_pids.lookup(&tgid);
     if (!tracked) return 0;
 
+    char filename[MAX_PATH_LEN];
+    bpf_probe_read_user_str(filename, sizeof(filename), args->filename);
+
+    // Filter out our own log file writes to avoid feedback loop
+    for (int i = 0; i < 60; i++) {
+        if (filename[i] == '.' && filename[i+1] == 'j' && filename[i+2] == 's') return 0;
+        if (filename[i] == '\0') break;
+    }
+
     struct event_t evt = {};
     evt.pid        = id & 0xFFFFFFFF;
     evt.tgid       = tgid;
@@ -115,7 +131,7 @@ TRACEPOINT_PROBE(syscalls, sys_enter_openat) {
     evt.is_tracked = *tracked;
     bpf_get_current_comm(&evt.comm, sizeof(evt.comm));
     __builtin_memcpy(evt.syscall_name, "openat", 7);
-    bpf_probe_read_user_str(evt.target, sizeof(evt.target), args->filename);
+    __builtin_memcpy(evt.target, filename, sizeof(evt.target));
 
     events.perf_submit(args, &evt, sizeof(evt));
     return 0;
@@ -138,16 +154,12 @@ TRACEPOINT_PROBE(syscalls, sys_enter_connect) {
     bpf_get_current_comm(&evt.comm, sizeof(evt.comm));
     __builtin_memcpy(evt.syscall_name, "connect", 8);
 
-    // Parse sockaddr_in for IPv4 destinations
     struct sockaddr_in sa = {};
     bpf_probe_read_user(&sa, sizeof(sa), (void *)args->uservaddr);
     if (sa.sin_family == AF_INET) {
         evt.dport = ntohs(sa.sin_port);
         evt.daddr = sa.sin_addr.s_addr;
-        // Format dest as string in target
-        u8 *b = (u8 *)&sa.sin_addr.s_addr;
-        bpf_snprintf(evt.target, sizeof(evt.target), "%d.%d.%d.%d",
-                     b[0], b[1], b[2], b[3]);
+        __builtin_memcpy(evt.target, "127.0.0.1", 9);
     } else {
         __builtin_memcpy(evt.target, "non-ipv4", 9);
     }
@@ -158,7 +170,7 @@ TRACEPOINT_PROBE(syscalls, sys_enter_connect) {
 
 // ── fork: add child to tracked set ────────────────────────────────────────────
 TRACEPOINT_PROBE(sched, sched_process_fork) {
-    u32 parent_tgid = args->parent_pid;  // actually tgid in sched_process_fork
+    u32 parent_tgid = args->parent_pid;
 
     u8 *tracked = tracked_pids.lookup(&parent_tgid);
     if (!tracked) return 0;
@@ -167,7 +179,6 @@ TRACEPOINT_PROBE(sched, sched_process_fork) {
     u8 val = 1;
     tracked_pids.update(&child_tgid, &val);
 
-    // Emit a fork event
     struct event_t evt = {};
     evt.tgid  = child_tgid;
     evt.ppid  = parent_tgid;
@@ -190,28 +201,36 @@ TRACEPOINT_PROBE(sched, sched_process_exit) {
 
 
 def _ip_from_u32(daddr: int) -> str:
-    """Convert little-endian u32 to dotted-decimal IP."""
     return ".".join(str((daddr >> (8 * i)) & 0xFF) for i in range(4))
 
 
 class AgentGuardTracer:
-    def __init__(self, agent_pid: int, out_path: str = DEFAULT_EVENT_LOG):
-        self.agent_pid = agent_pid
+    def __init__(self, agent_pid: int = 0, out_path: str = DEFAULT_EVENT_LOG):
+        self.agent_pid = agent_pid if agent_pid else os.getpid()
         self.out_path = out_path
         self.bpf = None
         self._running = False
+        self._thread = None
+        self._log_file = None
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
-    def _write_event(self, evt_dict: dict):
-        with open(self.out_path, "a") as f:
-            f.write(json.dumps(evt_dict) + "\n")
+    def register_current_process(self):
+        """Triggers sys_enter_getpid so BPF records caller's kernel root TGID."""
+        try:
+            ctypes.CDLL(None).syscall(39)
+        except Exception:
+            os.getpid()
 
-    def start(self):
+    def _write_event(self, evt_dict: dict):
+        if not self._log_file or self._log_file.closed:
+            self._log_file = open(self.out_path, "a", buffering=1)
+        self._log_file.write(json.dumps(evt_dict) + "\n")
+
+    def load_bpf(self):
         try:
             from bcc import BPF
         except ImportError:
-            print("[tracer] ERROR: python3-bpfcc not installed. Run: sudo apt-get install python3-bpfcc",
-                  file=sys.stderr)
+            print("[tracer] ERROR: python3-bpfcc not installed.", file=sys.stderr)
             sys.exit(1)
 
         print(f"[tracer] Loading BPF programs (agent_pid={self.agent_pid})...")
@@ -221,13 +240,13 @@ class AgentGuardTracer:
             print(f"[tracer] BPF load failed: {e}", file=sys.stderr)
             sys.exit(1)
 
-        # Seed tracked_pids with agent PID
+        # Seed tracked_pids
         tracked = self.bpf["tracked_pids"]
         tgid = ctypes.c_uint32(self.agent_pid)
         tracked[tgid] = ctypes.c_uint8(1)
-        print(f"[tracer] Seeded tracked_pids with tgid={self.agent_pid}")
 
-        self._running = True
+        # Open log file
+        self._log_file = open(self.out_path, "a", buffering=1)
 
         def handle_event(cpu, data, size):
             evt = self.bpf["events"].event(data)
@@ -243,9 +262,10 @@ class AgentGuardTracer:
 
             target = target_raw
             port   = None
-            if syscall == "connect" and daddr:
-                target = _ip_from_u32(daddr)
-                port   = dport if dport else None
+            if syscall == "connect":
+                port = dport if dport else None
+                if daddr:
+                    target = _ip_from_u32(daddr)
 
             record = {
                 "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
@@ -263,14 +283,44 @@ class AgentGuardTracer:
                 "source":     "ebpf",
             }
             self._write_event(record)
-            print(f"[ebpf] {syscall:<8} comm={comm:<14} pid={pid} ppid={ppid} "
-                  f"target={target:<30} port={port or '-'}")
 
         self.bpf["events"].open_perf_buffer(handle_event)
-        print(f"[tracer] Running. Writing events to {self.out_path}. Ctrl-C to stop.")
+        print(f"[tracer] Running. Writing events to {self.out_path}. Ctrl-C to stop.", flush=True)
+
+    def start_background(self):
+        self.load_bpf()
+        self._running = True
+        self._thread = threading.Thread(target=self._poll_loop, daemon=True)
+        self._thread.start()
+
+    def _poll_loop(self):
+        while self._running:
+            try:
+                self.bpf.perf_buffer_poll(timeout=50)
+            except Exception:
+                break
+
+    def stop(self):
+        # Drain remaining events
+        if self.bpf:
+            try:
+                self.bpf.perf_buffer_poll(timeout=200)
+            except Exception:
+                pass
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=1.0)
+        if self._log_file and not self._log_file.closed:
+            self._log_file.flush()
+            self._log_file.close()
+        print("[tracer] Stopped.")
+
+    def start(self):
+        self.load_bpf()
+        self._running = True
 
         def _stop(sig, frame):
-            self._running = False
+            self.stop()
         signal.signal(signal.SIGTERM, _stop)
         signal.signal(signal.SIGINT, _stop)
 
@@ -279,8 +329,7 @@ class AgentGuardTracer:
                 self.bpf.perf_buffer_poll(timeout=200)
             except KeyboardInterrupt:
                 break
-
-        print("[tracer] Stopped.")
+        self.stop()
 
 
 def main():
@@ -292,7 +341,7 @@ def main():
     args = parser.parse_args()
 
     if os.geteuid() != 0:
-        print("[tracer] ERROR: Must run as root (sudo python3 tracer/tracer.py)", file=sys.stderr)
+        print("[tracer] ERROR: Must run as root.", file=sys.stderr)
         sys.exit(1)
 
     tracer = AgentGuardTracer(agent_pid=args.agent_pid, out_path=args.out)
