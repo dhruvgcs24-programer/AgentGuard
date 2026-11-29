@@ -1,0 +1,13 @@
+{
+  "timestamp": "2026-11-29T18:00:43Z",
+  "trials": 50,
+  "unit": "microseconds (us)",
+  "mean_us": 144.39,
+  "median_us": 135.32,
+  "min_us": 83.43,
+  "max_us": 394.32,
+  "p95_us": 219.28,
+  "p99_us": 394.32,
+  "mean_ms": 0.144,
+  "median_ms": 0.135
+}
