@@ -1,3 +1,4 @@
 """AgentGuard Agent & Taint Package"""
-from .ai_agent import AIAgent, ProductionTaintEngine
+from .taint import TaintTracker
 
+__all__ = ["TaintTracker"]
