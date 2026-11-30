@@ -34,7 +34,8 @@ def run_demo():
     # 2. Initialize P2 Broker
     print("\n[P2] Initializing Landlock LSM Tool Broker...")
     broker = ToolBroker(tracer=tracer)
-    print(f"  -> Detected Landlock ABI: v{broker.abi_version} (TCP Net Port Control Supported)")
+    abi_desc = "(TCP Net Port Control Supported)" if broker.abi_version >= 4 else "(Filesystem active; cgroup/BPF net fallback)"
+    print(f"  -> Detected Landlock ABI: v{broker.abi_version} {abi_desc}")
 
     # 3. Initialize P3 AI Agent
     print("\n[P3] Initializing Ollama AI Agent & Dynamic Taint Engine...")

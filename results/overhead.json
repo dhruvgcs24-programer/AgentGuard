@@ -1,0 +1,19 @@
+{
+  "timestamp": "2026-11-29T17:59:58Z",
+  "tracer_active": true,
+  "baseline": {
+    "syscall_1000_ops_ms": 1.78,
+    "spawn_50_procs_ms": 61.16,
+    "connect_50_ops_ms": 1.17
+  },
+  "traced": {
+    "syscall_1000_ops_ms": 2.72,
+    "spawn_50_procs_ms": 51.87,
+    "connect_50_ops_ms": 1.55
+  },
+  "overhead_percent": {
+    "syscall_1000_ops_ms": 52.8,
+    "spawn_50_procs_ms": -15.2,
+    "connect_50_ops_ms": 32.5
+  }
+}

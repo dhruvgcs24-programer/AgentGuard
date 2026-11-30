@@ -1,17 +1,15 @@
 /*
  * AgentGuard - Production Landlock Sandboxing Executor (C Implementation)
  * =======================================================================
- * This binary acts as the isolated execution wrapper for AI Agent tools.
- * It is invoked post-fork and pre-execve to configure the Linux kernel's
- * Landlock LSM ruleset and PR_SET_NO_NEW_PRIVS before execvp() replaces
- * the process image.
+ * Isolates tool execution using Linux kernel Landlock LSM and PR_SET_NO_NEW_PRIVS.
  *
- * Supported Features:
- *   - Read-only directory allowlisting (LANDLOCK_RULE_PATH_BENEATH)
- *   - Write-only / Read-Write directory allowlisting
- *   - TCP port filtering (LANDLOCK_RULE_NET_PORT, Landlock ABI v4+)
- *   - PR_SET_NO_NEW_PRIVS enforcement
- *   - Strict "enforce" vs soft "audit" modes
+ * Supported features:
+ *   --ro <path>           Allow read-only filesystem access
+ *   --rw <path>           Allow read-write filesystem access
+ *   --exec-allow <path>   Allow execution of specific binary (strict exec allowlist)
+ *   --allow-port <port>   Allow outbound TCP connection (ABI v4+)
+ *   --mode <mode>         'enforce' (default) or 'audit'
+ *   --version             Print Landlock ABI version
  */
 
 #ifndef _GNU_SOURCE
@@ -145,11 +143,12 @@ static int add_net_rule(int ruleset_fd, uint64_t port, uint64_t access) {
 void print_usage(const char *prog) {
     fprintf(stderr, "Usage: %s [options] -- <command> [args...]\n", prog);
     fprintf(stderr, "Options:\n");
-    fprintf(stderr, "  --ro <path>         Allow read-only filesystem access to <path>\n");
-    fprintf(stderr, "  --rw <path>         Allow read-write filesystem access to <path>\n");
-    fprintf(stderr, "  --allow-port <port> Allow outbound TCP connection to <port> (e.g. 11434 for Ollama)\n");
-    fprintf(stderr, "  --mode <mode>       'enforce' (default) or 'audit'\n");
-    fprintf(stderr, "  --version           Print Landlock ABI version\n");
+    fprintf(stderr, "  --ro <path>           Allow read-only filesystem access to <path>\n");
+    fprintf(stderr, "  --rw <path>           Allow read-write filesystem access to <path>\n");
+    fprintf(stderr, "  --exec-allow <path>   Allow execution of specific binary (strict allowlist)\n");
+    fprintf(stderr, "  --allow-port <port>   Allow outbound TCP connection to <port> (ABI v4+)\n");
+    fprintf(stderr, "  --mode <mode>         'enforce' (default) or 'audit'\n");
+    fprintf(stderr, "  --version             Print Landlock ABI version\n");
 }
 
 int main(int argc, char *argv[]) {
@@ -175,6 +174,8 @@ int main(int argc, char *argv[]) {
     int ro_count = 0;
     char *rw_paths[64];
     int rw_count = 0;
+    char *exec_paths[64];
+    int exec_count = 0;
     uint64_t allowed_ports[16];
     int port_count = 0;
     int cmd_idx = -1;
@@ -187,6 +188,8 @@ int main(int argc, char *argv[]) {
             ro_paths[ro_count++] = argv[++i];
         } else if (strcmp(argv[i], "--rw") == 0 && i + 1 < argc) {
             rw_paths[rw_count++] = argv[++i];
+        } else if (strcmp(argv[i], "--exec-allow") == 0 && i + 1 < argc) {
+            exec_paths[exec_count++] = argv[++i];
         } else if (strcmp(argv[i], "--allow-port") == 0 && i + 1 < argc) {
             allowed_ports[port_count++] = (uint64_t)atoi(argv[++i]);
         } else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
@@ -199,11 +202,6 @@ int main(int argc, char *argv[]) {
         print_usage(argv[0]);
         return 1;
     }
-
-    /* Standard system directories needed for binary loader and runtime */
-    const char *default_system_ro[] = {
-        "/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/bin", "/bin", "/etc/ld.so.cache", "/etc/alternatives"
-    };
 
     uint64_t fs_handled = ACCESS_FS_EXECUTE | ACCESS_FS_WRITE_FILE | ACCESS_FS_READ_FILE |
                           ACCESS_FS_READ_DIR | ACCESS_FS_REMOVE_DIR | ACCESS_FS_REMOVE_FILE |
@@ -229,24 +227,47 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* 1. Add standard system library paths */
-    uint64_t ro_access = ACCESS_FS_EXECUTE | ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR;
-    for (size_t i = 0; i < sizeof(default_system_ro)/sizeof(default_system_ro[0]); i++) {
-        add_path_rule(ruleset_fd, default_system_ro[i], ro_access);
+    /* System libraries: always need read/dir, dynamic loader needs execute */
+    const char *sys_lib_paths[] = {
+        "/lib", "/lib64", "/usr/lib", "/usr/lib64", "/etc/ld.so.cache", "/etc/alternatives"
+    };
+    uint64_t lib_access = ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR | ACCESS_FS_EXECUTE;
+    for (size_t i = 0; i < sizeof(sys_lib_paths)/sizeof(sys_lib_paths[0]); i++) {
+        add_path_rule(ruleset_fd, sys_lib_paths[i], lib_access);
     }
 
-    /* 2. Add user-specified read-only directories */
+    /* System bin dirs:
+     * If an explicit exec allowlist is given, /bin and /usr/bin get read-only access (no execute!).
+     * Execution is only granted to explicit --exec-allow paths.
+     * Otherwise, /bin and /usr/bin get execute access by default.
+     */
+    const char *sys_bin_paths[] = { "/usr/bin", "/bin" };
+    uint64_t bin_access = (exec_count > 0)
+        ? (ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR)
+        : (ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR | ACCESS_FS_EXECUTE);
+
+    for (size_t i = 0; i < sizeof(sys_bin_paths)/sizeof(sys_bin_paths[0]); i++) {
+        add_path_rule(ruleset_fd, sys_bin_paths[i], bin_access);
+    }
+
+    /* Add explicit exec allowlist rules */
+    for (int i = 0; i < exec_count; i++) {
+        add_path_rule(ruleset_fd, exec_paths[i], ACCESS_FS_EXECUTE | ACCESS_FS_READ_FILE);
+    }
+
+    /* User-specified read-only directories */
+    uint64_t ro_access = ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR;
     for (int i = 0; i < ro_count; i++) {
         add_path_rule(ruleset_fd, ro_paths[i], ro_access);
     }
 
-    /* 3. Add user-specified read-write directories */
+    /* User-specified read-write directories */
     uint64_t rw_access = fs_handled;
     for (int i = 0; i < rw_count; i++) {
         add_path_rule(ruleset_fd, rw_paths[i], rw_access);
     }
 
-    /* 4. Add allowed TCP ports (ABI v4+) */
+    /* Allowed TCP ports (ABI v4+) */
     if (abi >= 4) {
         for (int i = 0; i < port_count; i++) {
             add_net_rule(ruleset_fd, allowed_ports[i], ACCESS_NET_CONNECT_TCP);
@@ -273,10 +294,10 @@ int main(int argc, char *argv[]) {
 
     close(ruleset_fd);
 
-    /* Execute the requested command */
+    /* Execute target command */
     execvp(argv[cmd_idx], &argv[cmd_idx]);
 
-    /* If execvp returns, an error occurred */
+    /* If execvp returns, it failed (e.g. EACCES if binary not in exec allowlist) */
     fprintf(stderr, "[AgentGuard-Executor] Failed to execute '%s': %s\n", argv[cmd_idx], strerror(errno));
-    return 127;
+    return (errno == EACCES) ? 126 : 127;
 }

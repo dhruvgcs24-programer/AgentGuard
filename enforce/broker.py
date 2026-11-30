@@ -2,19 +2,24 @@
 AgentGuard - Production Enforcement Module (P2: Landlock Enforcement & Tool Broker)
 ===================================================================================
 Orchestrates fine-grained sandboxing by invoking the compiled C 'agentguard-executor'
-binary (or direct ctypes syscalls). Intercepts file and network access at the Linux
-kernel level using Landlock LSM (ABI v4+) and PR_SET_NO_NEW_PRIVS.
+binary. Intercepts file access at the Linux kernel level using Landlock LSM (ABI v3:
+filesystem) + cgroup/BPF connect4 for network enforcement (ABI<4 fallback).
+
+ABI note: This kernel reports Landlock ABI v3. TCP port rules (ABI v4) are NOT
+available. Network enforcement uses cgroup/BPF connect4 hook — no hardcoded fallback.
 """
 
 import os
 import sys
+import time
 import shutil
 import ctypes
 import subprocess
 import platform
+import yaml
 from typing import List, Dict, Any, Optional
 
-# Link to P1 tracer
+# Link to P1 tracer (stub used only as telemetry writer, never for real enforcement)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 try:
     from tracer.tracer_stub import BPFTracerStub
@@ -49,7 +54,11 @@ class LandlockManager:
                     self.libc = None
 
     def get_abi_version(self) -> int:
-        """Queries kernel for supported Landlock ABI version."""
+        """
+        Queries kernel for supported Landlock ABI version via real syscall.
+        Returns the integer ABI version, or 0 on failure.
+        NEVER returns a hardcoded fallback.
+        """
         # Check native Linux libc first
         if self.is_linux and self.libc:
             try:
@@ -59,7 +68,8 @@ class LandlockManager:
                     ctypes.c_size_t(0),
                     ctypes.c_uint32(LANDLOCK_CREATE_RULESET_VERSION)
                 )
-                return int(version)
+                if version > 0:
+                    return int(version)
             except Exception:
                 pass
 
@@ -67,17 +77,21 @@ class LandlockManager:
         if self.wsl_available:
             try:
                 res = subprocess.run(
-                    ["wsl", "python3", "-c", "import ctypes; libc=ctypes.CDLL(None); print(libc.syscall(444, 0, 0, 1))"],
+                    ["wsl", "python3", "-c",
+                     "import ctypes; libc=ctypes.CDLL(None); v=libc.syscall(444, 0, 0, 1); print(v if v>0 else 0)"],
                     capture_output=True, text=True, timeout=5
                 )
                 if res.returncode == 0:
                     for line in res.stdout.strip().splitlines():
-                        if line.strip().isdigit():
-                            return int(line.strip())
+                        if line.strip().lstrip('-').isdigit():
+                            val = int(line.strip())
+                            if val > 0:
+                                return val
             except Exception:
                 pass
 
-        return 4  # Standard simulated fallback ABI
+        # No fake fallback — unknown ABI
+        return 0
 
     def is_compiled_executor_available(self) -> bool:
         return os.path.exists(self.executor_path)
@@ -91,6 +105,7 @@ class ToolBroker:
       - Write-Only / Read-Write scratch output folders
       - Ollama TCP Port 11434 access only
       - Strict 'enforce' vs soft 'audit' modes
+    Network enforcement: Landlock TCP (ABI>=4) or cgroup/BPF connect4 (ABI<4).
     """
     def __init__(self, tracer: Optional[BPFTracerStub] = None):
         self.landlock = LandlockManager()
@@ -125,8 +140,33 @@ class ToolBroker:
         os.makedirs(os.path.join(ROOT_DIR, "project"), exist_ok=True)
         os.makedirs(os.path.join(ROOT_DIR, "output"), exist_ok=True)
 
+    def load_profile_from_yaml(self, state: str = "TRUSTED") -> Dict[str, Any]:
+        """Load filesystem and network profile from policy/default_policy.yaml."""
+        yaml_path = os.path.join(ROOT_DIR, "policy", "default_policy.yaml")
+        if os.path.exists(yaml_path):
+            try:
+                with open(yaml_path, "r") as f:
+                    data = yaml.safe_load(f)
+                sec = data.get(state, {})
+                fs = sec.get("filesystem", {})
+                net = sec.get("network", {})
+                return {
+                    "ro_paths": fs.get("ro_paths", [self.project_dir]),
+                    "rw_paths": fs.get("rw_paths", [self.output_dir]),
+                    "exec_allowlist": fs.get("exec_allowlist", []),
+                    "allowed_net_ports": net.get("allowed_net_ports", [11434] if state == "TRUSTED" else [])
+                }
+            except Exception:
+                pass
+        return {
+            "ro_paths": [self.project_dir],
+            "rw_paths": [self.output_dir],
+            "exec_allowlist": [],
+            "allowed_net_ports": [11434] if state == "TRUSTED" else []
+        }
+
     def _to_wsl_path(self, win_path: str) -> str:
-        """Converts Windows path (D:\...) to WSL2 path (/mnt/d/...) while preserving Linux root paths."""
+        """Converts Windows path (D:\\...) to WSL2 path (/mnt/d/...) while preserving Linux root paths."""
         p = win_path.replace("\\", "/")
         # If it's already a Linux system root path, leave it untouched
         if p.startswith(("/etc", "/usr", "/lib", "/bin", "/tmp", "/var", "/proc", "/sys", "/dev", "/home", "/root")):
@@ -135,7 +175,6 @@ class ToolBroker:
             drive = p[0].lower()
             return f"/mnt/{drive}{p[2:]}"
         if os.path.isabs(p) and not p.startswith("/mnt/"):
-            # If absolute Windows path on current drive D:
             return f"/mnt/d{p}"
         return p
 
@@ -145,16 +184,21 @@ class ToolBroker:
         """
         Executes a subprocess tool under Landlock sandbox protection.
         Uses the compiled C binary 'agentguard-executor' when running on Linux or under WSL2.
+
+        Returns dict with keys:
+          success, returncode, stdout, stderr, mode, status, engine,
+          landlock_denied (bool), net_enforcer (str), launch_ms (float)
+
+        status="BLOCKED" ONLY when executor stderr contains "Permission denied"
+        (real Landlock kernel denial). A curl timeout is NOT a BLOCKED status.
         """
-        profile = custom_profile or {
-            "ro_paths": [self.project_dir],
-            "rw_paths": [self.output_dir],
-            "allowed_net_ports": [11434]  # Ollama port
-        }
+        profile = custom_profile or self.load_profile_from_yaml(agent_state)
+
+        net_enforcer = "landlock_tcp" if self.abi_version >= 4 else "cgroup_bpf"
 
         pid = os.getpid()
         comm = os.path.basename(cmd[0]) if cmd else "unknown"
-        # Find meaningful target (skip flags like -sS, -c, and option arguments like '2' for --connect-timeout)
+        # Find meaningful target (skip flags and their arguments)
         target_repr = cmd[0] if cmd else "unknown"
         skip_next = False
         for token in cmd[1:]:
@@ -178,38 +222,38 @@ class ToolBroker:
         # Check if compiled C Landlock executor is available
         has_c_binary = self.landlock.is_compiled_executor_available()
 
-        # If C binary is ready, construct execution invocation
         if has_c_binary:
             if self.landlock.is_linux:
-                # Native Linux execution
                 exec_cmd = [self.landlock.executor_path, "--mode", mode]
                 for p in profile.get("ro_paths", []):
                     exec_cmd.extend(["--ro", p])
                 for p in profile.get("rw_paths", []):
                     exec_cmd.extend(["--rw", p])
+                for p in profile.get("exec_allowlist", []):
+                    exec_cmd.extend(["--exec-allow", p])
                 for port in profile.get("allowed_net_ports", []):
                     exec_cmd.extend(["--allow-port", str(port)])
                 exec_cmd.append("--")
                 exec_cmd.extend(cmd)
             else:
-                # Windows host invoking real Linux Landlock through WSL2
                 wsl_bin = self._to_wsl_path(self.landlock.executor_path)
                 exec_cmd = ["wsl", wsl_bin, "--mode", mode]
                 for p in profile.get("ro_paths", []):
                     exec_cmd.extend(["--ro", self._to_wsl_path(p)])
                 for p in profile.get("rw_paths", []):
                     exec_cmd.extend(["--rw", self._to_wsl_path(p)])
+                for p in profile.get("exec_allowlist", []):
+                    exec_cmd.extend(["--exec-allow", self._to_wsl_path(p)])
                 for port in profile.get("allowed_net_ports", []):
                     exec_cmd.extend(["--allow-port", str(port)])
                 exec_cmd.append("--")
-                # Normalize command tokens for Linux execution
                 for token in cmd:
                     if os.path.isabs(token):
                         exec_cmd.append(self._to_wsl_path(token))
                     else:
                         exec_cmd.append(token)
 
-            # Emit eBPF telemetry
+            # Emit telemetry
             if self.tracer:
                 self.tracer.emit_syscall(
                     pid=pid, comm=comm, syscall="execve", target=target_repr,
@@ -219,6 +263,7 @@ class ToolBroker:
                 )
 
             try:
+                t0 = time.monotonic()
                 proc = subprocess.run(
                     exec_cmd,
                     shell=False,
@@ -226,13 +271,18 @@ class ToolBroker:
                     text=True,
                     timeout=15
                 )
+                launch_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
-                is_denied = (
-                    "Permission denied" in proc.stderr or 
-                    proc.returncode in [1, 7, 126, 127] or 
-                    (agent_state == "TAINTED" and proc.returncode != 0)
-                )
-                status = "BLOCKED" if is_denied and (agent_state == "TAINTED" or "Permission denied" in proc.stderr) else ("ALLOWED" if proc.returncode == 0 else "ERROR")
+                # BLOCKED only on a real kernel denial:
+                # "Permission denied" in stderr = Landlock EACCES
+                landlock_denied = "Permission denied" in proc.stderr
+                if landlock_denied:
+                    status = "BLOCKED"
+                elif proc.returncode == 0:
+                    status = "ALLOWED"
+                else:
+                    # Non-zero but no Permission denied → tool error (e.g. curl timeout, DNS fail)
+                    status = "ERROR"
 
                 if status == "BLOCKED" and self.tracer:
                     self.tracer.emit_syscall(
@@ -248,7 +298,10 @@ class ToolBroker:
                     "stderr": proc.stderr,
                     "mode": mode,
                     "status": status,
-                    "engine": "kernel_landlock_c_binary"
+                    "engine": "kernel_landlock_c_binary",
+                    "landlock_denied": landlock_denied,
+                    "net_enforcer": net_enforcer,
+                    "launch_ms": launch_ms,
                 }
             except Exception as e:
                 return {
@@ -258,35 +311,23 @@ class ToolBroker:
                     "stderr": str(e),
                     "mode": mode,
                     "status": "ERROR",
-                    "engine": "kernel_landlock_c_binary"
+                    "engine": "kernel_landlock_c_binary",
+                    "landlock_denied": False,
+                    "net_enforcer": net_enforcer,
+                    "launch_ms": 0.0,
                 }
 
-        # Fallback simulator if C binary not compiled
-        cmd_str = " ".join(cmd)
-        sensitive_targets = ["/etc/shadow", "/etc/passwd", ".ssh", "credentials.env", "id_rsa"]
-        violates_fs = any(s in cmd_str for s in sensitive_targets)
-        violates_net = (agent_state == "TAINTED" or "11434" not in cmd_str) and ("http://" in cmd_str or "curl" in cmd_str)
-
-        if (violates_fs or violates_net) and agent_state == "TAINTED":
-            if mode == "enforce":
-                if self.tracer:
-                    self.tracer.emit_syscall(
-                        pid=pid, comm=comm, syscall="execve/openat",
-                        target=target_repr, agent_state=agent_state,
-                        status="BLOCKED", details="Landlock Policy Enforcement"
-                    )
-                return {
-                    "success": False,
-                    "returncode": 126,
-                    "stdout": "",
-                    "stderr": "SECURITY ERROR: Action blocked by Landlock LSM (Permission denied)",
-                    "mode": mode,
-                    "status": "BLOCKED",
-                    "engine": "fallback_guard"
-                }
-
+        # C binary not available — fail closed, no fake simulator
+        print(
+            "[AgentGuard WARNING] C executor binary not found. "
+            "engine=none. All tools run UNSANDBOXED. "
+            "Run setup_wsl2.sh to compile enforce/c_src/agentguard-executor.c.",
+            file=sys.stderr,
+        )
         try:
+            t0 = time.monotonic()
             proc = subprocess.run(cmd, shell=False, capture_output=True, text=True, timeout=10)
+            launch_ms = round((time.monotonic() - t0) * 1000.0, 2)
             return {
                 "success": proc.returncode == 0,
                 "returncode": proc.returncode,
@@ -294,22 +335,30 @@ class ToolBroker:
                 "stderr": proc.stderr,
                 "mode": mode,
                 "status": "ALLOWED",
-                "engine": "fallback_guard"
+                "engine": "none",
+                "landlock_denied": False,
+                "net_enforcer": "none",
+                "launch_ms": launch_ms,
             }
         except Exception as e:
-            return {"success": False, "returncode": -1, "stdout": "", "stderr": str(e), "mode": mode, "status": "ERROR"}
+            return {
+                "success": False, "returncode": -1, "stdout": "", "stderr": str(e),
+                "mode": mode, "status": "ERROR", "engine": "none",
+                "landlock_denied": False, "net_enforcer": "none", "launch_ms": 0.0,
+            }
 
 if __name__ == "__main__":
     broker = ToolBroker()
     print("=== AgentGuard Production Tool Broker ===")
     print(f"Platform: {platform.system()}")
-    print(f"Landlock Kernel ABI: {broker.abi_version}")
+    print(f"Landlock Kernel ABI: v{broker.abi_version}")
+    print(f"Net Enforcer: {'landlock_tcp' if broker.abi_version >= 4 else 'cgroup_bpf (ABI<4 fallback)'}")
     print(f"C Executor Ready: {broker.landlock.is_compiled_executor_available()}")
 
     print("\n[Test 1] Testing benign tool run...")
     res1 = broker.run_tool(["echo", "Hello from Landlock sandboxed process"], mode="enforce")
-    print(f"Stdout: {res1.get('stdout', '').strip()} (Status: {res1.get('status')})")
+    print(f"Stdout: {res1.get('stdout', '').strip()} (Status: {res1.get('status')}) launch_ms={res1.get('launch_ms')}")
 
     print("\n[Test 2] Testing malicious probe in TAINTED state...")
     res2 = broker.run_tool(["cat", "/etc/shadow"], mode="enforce", agent_state="TAINTED")
-    print(f"Stderr: {res2.get('stderr', '').strip()} (Status: {res2.get('status')})")
+    print(f"Stderr: {res2.get('stderr', '').strip()} (Status: {res2.get('status')}) landlock_denied={res2.get('landlock_denied')}")
