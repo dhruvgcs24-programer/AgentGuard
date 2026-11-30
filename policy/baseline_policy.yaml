@@ -2,11 +2,20 @@ version: '1.0'
 name: agentguard_least_privilege_baseline
 description: Synthesized Landlock + eBPF security boundary for Ollama Agent workloads
 landlock_abi_target: 4
+synthesized_from_trusted_events: 70
+allowed_binaries:
+- echo
+- ollama_agent
+- python.exe
+- python3
+- tool_broker
 filesystem:
   read_only_paths:
   - /workspace/project
+  - project
   write_only_paths:
   - /workspace/output
+  - output
   forbidden_denylist:
   - /etc/shadow
   - /etc/passwd
