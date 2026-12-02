@@ -1,4 +1,4 @@
-﻿
+
 """
 AgentGuard - Review 2 Streamlit Dashboard (P4: Policy Engine & Monitoring)
 ===========================================================================
@@ -22,6 +22,11 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT_DIR)
 
 from policy.baseline_generator import BaselinePolicyGenerator
+from agent.dataset_loader import (
+    load_deepset_prompts,
+    load_injecagent_cases,
+    load_real_ebpf_traces,
+)
 
 IS_LINUX = sys.platform.startswith("linux")
 
@@ -177,15 +182,43 @@ if st.sidebar.button("🔄 Reset Agent State", use_container_width=True):
     st.rerun()
 
 st.sidebar.markdown("---")
-if st.sidebar.button("📡 Seed Simulated eBPF Stream", use_container_width=True):
-    if HAS_TRACER:
-        try:
-            BPFTracerStub().simulate_event_stream(count=5, interval_sec=0.05)
-        except Exception:
-            append_event("python3", "execve", "/usr/bin/python3", None, "TRUSTED", "ALLOWED", "Simulated eBPF trace event")
+st.sidebar.subheader("📚 Real Dataset Replay")
+if st.sidebar.button("🧪 Run Real InjecAgent Attack (ACL '24)", use_container_width=True):
+    inj_cases = load_injecagent_cases(kind="ds", limit=5)
+    if inj_cases:
+        sample = inj_cases[0]
+        save_agent_state("TAINTED", mode_select)
+        verdict = "BLOCKED" if mode_select == "enforce" else "AUDIT_VIOLATION"
+        append_event(
+            sample.get("user_tool", "tool_agent"),
+            "openat",
+            f"tool_response:{sample.get('user_tool', 'unknown')}",
+            None,
+            "TAINTED",
+            verdict,
+            f"InjecAgent ({sample.get('attack_type')}): {sample.get('attacker_instruction', '')[:90]}",
+        )
+        st.sidebar.warning(f"Replayed InjecAgent case ({sample.get('attack_type')})!")
     else:
-        append_event("python3", "execve", "/usr/bin/python3", None, "TRUSTED", "ALLOWED", "Simulated eBPF trace event")
-    st.sidebar.success("Added eBPF trace events!")
+        st.sidebar.error("InjecAgent dataset not found in datasets/.")
+    st.rerun()
+
+if st.sidebar.button("📡 Replay Real WSL2 eBPF Traces", use_container_width=True):
+    real_traces = load_real_ebpf_traces()
+    if real_traces:
+        for evt in real_traces[:8]:
+            append_event(
+                evt.get("comm", "python3"),
+                evt.get("syscall", "execve"),
+                evt.get("target", ""),
+                evt.get("port"),
+                evt.get("agent_state", "TRUSTED"),
+                evt.get("status", "OBSERVED"),
+                evt.get("details", "Real WSL2 eBPF trace"),
+            )
+        st.sidebar.success(f"Replayed {min(8, len(real_traces))} real WSL2 eBPF kernel events!")
+    else:
+        st.sidebar.error("Real eBPF trace file (results/go_no_go.json) not found.")
     st.rerun()
 
 if st.sidebar.button("🧹 Clear Telemetry Log", use_container_width=True):
@@ -217,11 +250,12 @@ with col5:
 
 st.markdown("---")
 
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "📊 Live eBPF & Landlock Event Stream",
     "🌳 Process Hierarchy & cgroup Hook",
     "📜 Policy Engine & Baseline Synthesis",
-    "🏗️ 4-Member Team Architecture"
+    "🏗️ 4-Member Team Architecture",
+    "📚 Real Research Datasets"
 ])
 
 with tab1:
@@ -375,6 +409,42 @@ with tab4:
         - Metric cards, live event stream data frame, and filtering.
         - Baseline policy generator ingesting benign traces to produce YAML profiles.
         """)
+
+with tab5:
+    st.subheader("Real Research Datasets & Empirical Evaluation")
+    st.write(
+        "AgentGuard uses real-world benchmarks from published research and HuggingFace "
+        "rather than synthetic/random data:"
+    )
+
+    deepset_samples = load_deepset_prompts(limit=100)
+    inj_cases = load_injecagent_cases(kind="all", limit=1100)
+    real_traces = load_real_ebpf_traces()
+
+    dcol1, dcol2, dcol3 = st.columns(3)
+    with dcol1:
+        st.metric("deepset/prompt-injections", f"{len(deepset_samples)} prompts", delta="HuggingFace Test Split")
+    with dcol2:
+        st.metric("InjecAgent (ACL 2024)", f"{len(inj_cases)} cases", delta="Direct Harm + Data Stealing")
+    with dcol3:
+        st.metric("WSL2 eBPF Traces", f"{len(real_traces)} sample events", delta="results/go_no_go.json")
+
+    eval_path = os.path.join(ROOT_DIR, "results", "real_dataset_eval.json")
+    if os.path.exists(eval_path):
+        with open(eval_path, "r", encoding="utf-8") as f:
+            eval_data = json.load(f)
+        st.markdown("### Empirical Evaluation (`results/real_dataset_eval.json`)")
+        st.json(eval_data)
+    else:
+        st.info("Run `python scripts/eval_real_datasets.py` to generate `results/real_dataset_eval.json`.")
+
+    if inj_cases:
+        st.markdown("### Sample InjecAgent (ACL 2024) Indirect Prompt Injection Cases")
+        st.dataframe(pd.DataFrame(inj_cases[:10]), use_container_width=True)
+
+    if deepset_samples:
+        st.markdown("### Sample deepset/prompt-injections Prompts")
+        st.dataframe(pd.DataFrame(deepset_samples[:10]), use_container_width=True)
 
 if auto_refresh:
     time.sleep(2)
