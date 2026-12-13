@@ -1,4 +1,4 @@
-﻿"""
+"""
 AgentGuard - Policy Engine Module (P4: Baseline Generator)
 ==========================================================
 Ingests benign run trace logs emitted by eBPF/Landlock and generates
@@ -50,7 +50,7 @@ class BaselinePolicyGenerator:
                     except json.JSONDecodeError:
                         continue
 
-                    if evt.get("agent_state") == "TRUSTED" and evt.get("status") == "ALLOWED":
+                    if evt.get("agent_state") == "TRUSTED" and evt.get("status") in ("ALLOWED", "OBSERVED"):
                         ingested_count += 1
                         comm = evt.get("comm")
                         if comm:

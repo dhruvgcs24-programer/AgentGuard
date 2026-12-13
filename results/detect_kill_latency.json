@@ -1,13 +1,13 @@
 {
-  "timestamp": "2026-11-29T18:02:07Z",
+  "timestamp": "2026-12-13T07:04:11Z",
   "trials": 50,
   "unit": "microseconds (us)",
-  "mean_us": 150.62,
-  "median_us": 121.83,
-  "min_us": 85.06,
-  "max_us": 377.85,
-  "p95_us": 305.3,
-  "p99_us": 377.85,
-  "mean_ms": 0.151,
-  "median_ms": 0.122
+  "mean_us": 135.43,
+  "median_us": 117.49,
+  "min_us": 80.36,
+  "max_us": 364.3,
+  "p95_us": 274.31,
+  "p99_us": 364.3,
+  "mean_ms": 0.135,
+  "median_ms": 0.117
 }

@@ -205,14 +205,36 @@ def _ip_from_u32(daddr: int) -> str:
 
 
 class AgentGuardTracer:
-    def __init__(self, agent_pid: int = 0, out_path: str = DEFAULT_EVENT_LOG):
+    def __init__(self, agent_pid: int = 0, out_path: str = DEFAULT_EVENT_LOG, default_state: str = "TRUSTED"):
         self.agent_pid = agent_pid if agent_pid else os.getpid()
         self.out_path = out_path
+        self.default_state = default_state
+        self._state_file = os.path.join(DATA_DIR, "agent_state.json")
+        self._cached_state = default_state
+        self._last_state_check = 0.0
         self.bpf = None
         self._running = False
         self._thread = None
         self._log_file = None
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
+
+    def _get_agent_state(self) -> str:
+        """Reads live agent state from agent_state.json with a 0.5s cache."""
+        now = time.monotonic()
+        if now - self._last_state_check < 0.5:
+            return self._cached_state
+        self._last_state_check = now
+        try:
+            if os.path.exists(self._state_file):
+                with open(self._state_file, "r", encoding="utf-8") as f:
+                    state = json.load(f).get("state")
+                    if state in ("TRUSTED", "TAINTED"):
+                        self._cached_state = state
+                        return self._cached_state
+        except Exception:
+            pass
+        self._cached_state = self.default_state
+        return self._cached_state
 
     def register_current_process(self):
         """Triggers sys_enter_getpid so BPF records caller's kernel root TGID."""
@@ -278,7 +300,7 @@ class AgentGuardTracer:
                 "target":     target,
                 "port":       port,
                 "status":     "OBSERVED",
-                "agent_state": "UNKNOWN",
+                "agent_state": self._get_agent_state(),
                 "details":    f"eBPF trace (tgid={tgid})",
                 "source":     "ebpf",
             }
