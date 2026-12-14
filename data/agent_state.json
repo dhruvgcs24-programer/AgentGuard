@@ -1,6 +1,7 @@
 {
-  "state": "TAINTED",
+  "state": "TRUSTED",
   "mode": "enforce",
-  "pid": 2001,
-  "landlock_abi": 3
+  "pid": 35096,
+  "landlock_abi": 0,
+  "has_kernel_c_executor": true
 }
